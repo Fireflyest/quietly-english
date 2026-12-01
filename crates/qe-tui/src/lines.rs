@@ -489,13 +489,18 @@ fn rows_with_inner(
                 }
             }
             ToolLine::ReadingTranslation { text, active } => {
-                for piece in wrap(text, inner) {
+                // 英文段落每行都有 2 格悬挂缩进（paragraph_rows 的 INDENT），
+                // 译文也必须**每一行**缩进 2：只在整段开头加前缀的话，
+                // 换行后的第二行会顶格，和原文对不齐。
+                const INDENT: usize = 2;
+                for piece in wrap(text.trim(), inner.saturating_sub(INDENT)) {
+                    let line = format!("  {piece}");
                     let mut style = theme::muted();
                     if *active {
                         style = style.bg(theme::READING_BG);
                     }
-                    let width = display_width(&piece);
-                    let mut row = vec![Span::styled(piece.clone(), style)];
+                    let width = display_width(&line);
+                    let mut row = vec![Span::styled(line, style)];
                     if *active && width < inner {
                         row.push(Span::styled(
                             " ".repeat(inner - width),
@@ -1555,6 +1560,33 @@ mod tests {
         rows.into_iter()
             .map(|spans| spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn translations_wrap_with_the_same_hanging_indent_as_the_english() {
+        // 英文段落每行都有 2 格悬挂缩进；译文换行后每行也必须有，
+        // 否则第二行起顶格，和原文对不齐。
+        let long = "  这是一段很长的中文翻译需要换行才能放下第二行甚至第三行也放不下继续写继续写继续写";
+        let view = ToolView::new("read").line(ToolLine::ReadingTranslation {
+            text: long.to_string(),
+            active: false,
+        });
+        let (rows, _) = tool_lines_hits(&view, 24);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| row.iter().map(|span| span.content.as_ref()).collect())
+            .collect();
+        // 第一行是块头 `│ read`，其余都是译文行。
+        let body: Vec<&String> = texts.iter().skip(1).collect();
+        assert!(body.len() >= 2, "得真的换行才测得到缩进：{texts:?}");
+        for text in &body {
+            // 行首是块轨线 `│ `，缩进紧跟其后——和英文段落（轨线 + INDENT）同构。
+            let after_rail = text.strip_prefix("│ ").unwrap_or(text);
+            assert!(after_rail.starts_with("  "), "每一行都要有 2 格缩进：{text:?}");
+        }
+        // 缩进后的正文起点 = 2，与英文段落的 INDENT 一致。
+        let first = body[0].strip_prefix("│ ").unwrap_or(body[0]);
+        assert!(first.starts_with("  这是"), "首行内容紧跟缩进：{first:?}");
     }
 
     #[test]
