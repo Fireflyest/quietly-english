@@ -12,7 +12,7 @@ use crossterm::event::{
     MouseEventKind,
 };
 use qe_core::model::{Book, Rating, SessionLog, SrsCard, StudyCard, Word};
-use qe_core::view::{summary_tool, Accent, CardState, Message, SummaryStatus, TableView, ToolView};
+use qe_core::view::{summary_tool, Accent, CardState, Message, SummaryStatus, TableView, ToolLine, ToolView};
 use qe_core::{srs, time, Store};
 use qe_tui::{draw, DrawInfo, Suggestion, TerminalSession, Toast, View, ViewMode};
 
@@ -391,6 +391,53 @@ impl App {
         std::thread::spawn(move || {
             let _ = crate::translator::ai_generate_quick(&candidates, "Reply with the single word: ok");
         });
+    }
+
+    /// `/proficiency`：单词熟练度——按复习间隔分档的分布，外加最难
+    /// （忘得最多）与最稳（间隔最长）的词。数据全来自 `cards` 表的 SRS 状态。
+    fn show_proficiency(&mut self) -> Result<()> {
+        let book_id = self.book.as_ref().map(|book| book.id);
+        let stats = self.store.proficiency_stats(book_id)?;
+        if stats.total == 0 {
+            self.note("no cards yet · /study to begin");
+            return Ok(());
+        }
+        let max = stats
+            .buckets
+            .iter()
+            .map(|(_, count)| *count)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut view = ToolView::new("proficiency")
+            .accent(Accent::Note)
+            .result(format!("{} words in deck", stats.total));
+        for (label, count) in &stats.buckets {
+            if *count == 0 {
+                continue;
+            }
+            view = view.line(ToolLine::Bar {
+                label: label.clone(),
+                value: *count,
+                max,
+            });
+        }
+        if !stats.hardest.is_empty() {
+            view = view.spacer().muted("hardest · forgotten most");
+            for (lemma, lapses) in &stats.hardest {
+                view = view.kv(lemma, format!("{lapses} again"));
+            }
+        }
+        if !stats.steadiest.is_empty() {
+            view = view.spacer().muted("steadiest · longest interval");
+            for (lemma, days) in &stats.steadiest {
+                view = view.kv(lemma, format!("{days}d interval"));
+            }
+        }
+        self.push(Message::tool(
+            view.muted("interval = SRS 排的下次复习天数 · 越长说明记得越牢"),
+        ));
+        Ok(())
     }
 
     /// `/model`：看模型候选顺序（谁排第一、谁被封）；`/model reset` 解封并重新探测。
@@ -1541,6 +1588,7 @@ impl App {
             Command::Translate => self.toggle_translation(),
             Command::ApiKey(arg) => self.api_key(&arg),
             Command::Model(arg) => self.model_command(&arg),
+            Command::Proficiency => self.show_proficiency(),
             Command::Quiz(arg) => {
                 if arg.trim().is_empty() {
                     self.start_quiz()
@@ -4936,6 +4984,64 @@ mod tests {
             app.floating.iter().any(|note| note.warn
                 && note.text.contains("word polish failed")),
             "失败走红色悬浮"
+        );
+    }
+
+    #[test]
+    fn proficiency_lists_buckets_and_extremes() {
+        let Harness { mut app, _dir } = harness();
+
+        // 空库：还没有卡片，先说清楚怎么开始。
+        app.execute(Command::Proficiency).unwrap();
+        assert!(
+            app.messages.iter().any(|message| matches!(
+                &message.body,
+                Body::Text(text) if text.contains("no cards yet")
+            )),
+            "没卡时给起步提示"
+        );
+
+        // 直接造两张状态明确的卡：一张新词、一张毕业且忘过两次的长间隔卡。
+        let book = app.store.current_book().unwrap().expect("fixture deck");
+        let now = chrono::Utc::now();
+        let mut steady = qe_core::srs::review(None, Rating::Good, now);
+        steady.phase = qe_core::model::Phase::Review;
+        steady.interval_days = 30;
+        steady.lapses = 2;
+        app.store
+            .record_review("inspect", book.id, None, &steady, Rating::Again, now, false)
+            .unwrap();
+        let fresh = qe_core::model::SrsCard::new(now);
+        app.store
+            .record_review("reject", book.id, None, &fresh, Rating::Good, now, true)
+            .unwrap();
+
+        app.execute(Command::Proficiency).unwrap();
+        assert!(
+            app.messages.iter().any(|message| matches!(
+                &message.body,
+                Body::Tool(view) if view.name == "proficiency"
+                    && view.result.as_deref().is_some_and(|text| text.contains("2 words"))
+                    && view.lines.iter().any(|line| matches!(
+                        line,
+                        ToolLine::Bar { label, .. } if label == "new"
+                    ))
+                    && view.lines.iter().any(|line| matches!(
+                        line,
+                        ToolLine::Bar { label, .. } if label == ">21d"
+                    ))
+                    && view.lines.iter().any(|line| matches!(
+                        line,
+                        ToolLine::Kv { key, value }
+                            if key == "inspect" && value == "2 again"
+                    ))
+                    && view.lines.iter().any(|line| matches!(
+                        line,
+                        ToolLine::Kv { key, value }
+                            if key == "inspect" && value == "30d interval"
+                    ))
+            )),
+            "分布条形图 + 最难/最稳列表"
         );
     }
 

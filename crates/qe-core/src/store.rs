@@ -9,8 +9,8 @@ use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::model::{
-    Book, BookProgress,     DailyStats, DictReport, Example, ImportPlan, ImportReport, PracticeSetStat, Quiz, Rating,
-    ReviewStats, ReadingLog, ReadingStats, SessionLog, SrsCard, StudyCard, Word,
+    Book, BookProgress,     DailyStats, DictReport, Example, ImportPlan, ImportReport, PracticeSetStat, ProficiencyStats,
+    Quiz, Rating, ReviewStats, ReadingLog, ReadingStats, SessionLog, SrsCard, StudyCard, Word,
     TranslationAttempt, TranslationExercise, WordRoot,
 };
 
@@ -143,6 +143,8 @@ pub trait Store {
     fn streak(&self) -> Result<u32>;
     fn upcoming(&self, from: NaiveDate, days: usize) -> Result<Vec<(NaiveDate, u32)>>;
     fn review_stats(&self, day: NaiveDate, limit: usize) -> Result<ReviewStats>;
+    /// 单词熟练度：按间隔分档 + 最难/最稳词；`book_id` 为 `None` 时统计全部。
+    fn proficiency_stats(&self, book_id: Option<i64>) -> Result<ProficiencyStats>;
     fn learned_today(&self, book_id: i64) -> Result<u32>;
 
     // ---- 翻译学习 ----

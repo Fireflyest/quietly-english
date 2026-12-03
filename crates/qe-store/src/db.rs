@@ -9,8 +9,8 @@ use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use qe_core::model::{
     Book, BookProgress, Collocation, DailyStats, DictReport, Example, ImportPlan, ImportReport,
-    Phase, PracticeSetStat, Quiz, Rating, ReadingLog, ReadingStats, ReviewStats, SessionLog,
-    SrsCard, StudyCard, TranslationAttempt, TranslationExercise, Word, WordRoot,
+    Phase, PracticeSetStat, ProficiencyStats, Quiz, Rating, ReadingLog, ReadingStats, ReviewStats,
+    SessionLog, SrsCard, StudyCard, TranslationAttempt, TranslationExercise, Word, WordRoot,
 };
 use qe_core::store::Store;
 use qe_core::time;
@@ -2207,6 +2207,84 @@ impl Store for SqliteStore {
         })
     }
 
+    fn proficiency_stats(&self, book_id: Option<i64>) -> Result<ProficiencyStats> {
+        // 分档：new / learning(含 relearning) / review 按间隔 3、21 两刀切。
+        // 间隔是 SRS 排出来的下次复习天数——越长说明模型认为你记得越牢。
+        let scope = if book_id.is_some() { " AND book_id = ?1" } else { "" };
+        let binding = book_id.unwrap_or(-1);
+        // 不限词书时 SQL 里没有占位符，就不能传参数（rusqlite 会报参数个数错）。
+        let params: &[&dyn rusqlite::ToSql] = if book_id.is_some() {
+            &[&binding]
+        } else {
+            &[]
+        };
+        let (total, new, learning, short, mid, long): (i64, i64, i64, i64, i64, i64) = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(phase = 'new'), 0),
+                            COALESCE(SUM(phase IN ('learning', 'relearning')), 0),
+                            COALESCE(SUM(phase = 'review' AND interval_days <= 3), 0),
+                            COALESCE(SUM(phase = 'review' AND interval_days BETWEEN 4 AND 21), 0),
+                            COALESCE(SUM(phase = 'review' AND interval_days > 21), 0)
+                     FROM cards WHERE 1 = 1{scope}"
+                ),
+                params,
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?;
+        let buckets = vec![
+            ("new".to_string(), new as u32),
+            ("learning".to_string(), learning as u32),
+            ("≤3d".to_string(), short as u32),
+            ("4-21d".to_string(), mid as u32),
+            (">21d".to_string(), long as u32),
+        ];
+
+        // 最难：累计忘记次数优先，同分看难度（difficulty 越高越难）。
+        let hardest = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT lemma, lapses FROM cards
+                 WHERE lapses > 0{scope}
+                 ORDER BY lapses DESC, difficulty DESC, lemma
+                 LIMIT 5"
+            ))?;
+            let rows = stmt.query_map(params, |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        // 最稳：毕业卡里下次间隔最长的（间隔长 = 模型敢隔很久再见你）。
+        let steadiest = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT lemma, interval_days FROM cards
+                 WHERE phase = 'review' AND interval_days > 0{scope}
+                 ORDER BY interval_days DESC, ease DESC, lemma
+                 LIMIT 5"
+            ))?;
+            let rows = stmt.query_map(params, |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u32))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        Ok(ProficiencyStats {
+            total: total as u32,
+            buckets,
+            hardest,
+            steadiest,
+        })
+    }
+
     fn learned_today(&self, book_id: i64) -> Result<u32> {
         let key = time::format_day(time::today());
         let count: i64 = self.conn.query_row(
@@ -3222,6 +3300,71 @@ mod tests {
             .unwrap(), "已有词根的词跳过");
         let inspect = store.word("inspect").unwrap().unwrap();
         assert!(inspect.roots.len() > 1, "原有词根原样保留");
+    }
+
+    #[test]
+    fn proficiency_buckets_words_by_interval_and_ranks_them() {
+        let (mut store, _dir) = temp_store();
+        let mut plan = ImportPlan::new("p", "P", "fixture");
+        for lemma in ["alpha", "bravo", "charlie", "delta", "echo"] {
+            plan.words.push(Word::new(lemma, "n. 测试"));
+        }
+        store.import_plan(&plan).unwrap();
+        let book = store.current_book().unwrap().unwrap();
+
+        // 五张卡分别落进五个档：new / learning / ≤3d / 4-21d / >21d。
+        let now = Utc::now();
+        let state = |phase: Phase, interval: u32, lapses: u32| {
+            let mut card = srs::review(None, Rating::Good, now);
+            card.phase = phase;
+            card.interval_days = interval;
+            card.lapses = lapses;
+            card
+        };
+        let cases = [
+            ("alpha", Phase::New, 0, 0, true),
+            ("bravo", Phase::Learning, 0, 0, false),
+            ("charlie", Phase::Review, 3, 0, false),
+            ("delta", Phase::Review, 10, 0, false),
+            ("echo", Phase::Review, 100, 3, false),
+        ];
+        for (lemma, phase, interval, lapses, is_new) in cases {
+            let card = state(phase, interval, lapses);
+            store
+                .record_review(lemma, book.id, None, &card, Rating::Good, now, is_new)
+                .unwrap();
+        }
+
+        let stats = store.proficiency_stats(Some(book.id)).unwrap();
+        assert_eq!(stats.total, 5);
+        assert_eq!(
+            stats.buckets,
+            vec![
+                ("new".to_string(), 1),
+                ("learning".to_string(), 1),
+                ("≤3d".to_string(), 1),
+                ("4-21d".to_string(), 1),
+                (">21d".to_string(), 1),
+            ],
+            "五张卡各落一档"
+        );
+        assert_eq!(
+            stats.hardest.first().map(|(lemma, lapses)| (lemma.as_str(), *lapses)),
+            Some(("echo", 3)),
+            "忘得最多的排最前"
+        );
+        assert_eq!(
+            stats.steadiest
+                .first()
+                .map(|(lemma, days)| (lemma.as_str(), *days)),
+            Some(("echo", 100)),
+            "间隔最长的排最前"
+        );
+
+        // 不限词书时统计全部（这个库里也只有这五张）。
+        let all = store.proficiency_stats(None).unwrap();
+        assert_eq!(all.total, 5);
+        assert_eq!(all.buckets, stats.buckets);
     }
 
     #[test]

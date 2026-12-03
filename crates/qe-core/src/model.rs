@@ -398,6 +398,20 @@ pub struct ReviewStats {
     pub difficult_words: Vec<(String, u32)>,
 }
 
+/// 单词熟练度统计（`/proficiency`）：按复习间隔分档的分布，
+/// 外加最难（忘得最多）与最稳（间隔最长）的词。
+#[derive(Debug, Clone, Default)]
+pub struct ProficiencyStats {
+    /// 当前词书（或全部）的卡片总数。
+    pub total: u32,
+    /// `(档名, 词数)`，顺序固定：new → learning → ≤3d → 4-21d → >21d。
+    pub buckets: Vec<(String, u32)>,
+    /// `(词, 累计忘记次数)`，lapses 降序，最多 5 个。
+    pub hardest: Vec<(String, u32)>,
+    /// `(词, 下次复习间隔天数)`，review 卡按 interval 降序，最多 5 个。
+    pub steadiest: Vec<(String, u32)>,
+}
+
 /// A sentence used by the translation-learning module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslationExercise {

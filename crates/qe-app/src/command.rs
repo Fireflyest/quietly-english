@@ -45,6 +45,8 @@ pub enum Command {
     Practice(String),
     /// `/model [reset]`：看模型候选顺序与封禁；reset 解封并重新探测。
     Model(String),
+    /// `/proficiency`：单词熟练度分布 + 最难/最稳词。
+    Proficiency,
     /// `/goto <n>`：跳到第 n 段。
     Goto(String),
     /// `/take <n>`：把当前段第 n 个候选词收进词书。
@@ -262,6 +264,12 @@ pub const SPECS: &[Spec] = &[
         help: "model order, first pick & banned endpoints; reset re-enables them",
     },
     Spec {
+        name: "/proficiency",
+        alias: "mastery",
+        args: "",
+        help: "word mastery: interval buckets, hardest & steadiest words",
+    },
+    Spec {
         name: "/apikey",
         alias: "key",
         args: " <set|list|clear>",
@@ -347,6 +355,7 @@ impl Command {
             "quiz" | "test" => Command::Quiz(arg),
             "practice" => Command::Practice(arg),
             "model" | "models" => Command::Model(arg),
+            "proficiency" | "mastery" => Command::Proficiency,
             "goto" | "g" => Command::Goto(arg),
             "take" | "keep" => Command::Take(arg),
             "drop" | "delete" | "forget" => Command::Drop(arg),
@@ -694,6 +703,14 @@ mod tests {
         );
         assert_eq!(Command::parse("/models"), Some(Command::Model(String::new())));
         assert_eq!(arg_kind("/model"), ArgKind::Choice(&["reset"]));
+    }
+
+    #[test]
+    fn parses_proficiency_with_its_alias() {
+        assert_eq!(Command::parse("/proficiency"), Some(Command::Proficiency));
+        assert_eq!(Command::parse("/mastery"), Some(Command::Proficiency));
+        // 没有参数可补。
+        assert_eq!(arg_kind("/proficiency"), ArgKind::Free);
     }
 
     #[test]
